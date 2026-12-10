@@ -1,0 +1,21 @@
+# Hackathon demo only: use synthetic data; SQLite is temporary.
+services:
+  - type: web
+    name: aarogyan-demo
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: DEMO_MODE
+        value: "1"
+      - key: SECRET_KEY
+        sync: false
+      - key: AI_PROVIDER
+        value: gemini
+      - key: AI_MODEL
+        value: gemini-3.8-flash
