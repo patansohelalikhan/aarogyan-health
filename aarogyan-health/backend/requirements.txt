@@ -4,3 +4,4 @@ httpx
 python-multipart
 cryptography
 pypdf
+psycopg[binary]>=3.2,<4

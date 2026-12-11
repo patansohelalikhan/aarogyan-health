@@ -25,7 +25,76 @@ else:
     _key = _kf.read_bytes()
 fer = Fernet(_key)
 
+# Use persistent PostgreSQL when DATABASE_URL is configured; SQLite remains local-only.
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+class _PGRow(dict):
+    def __getitem__(self, key):
+        if isinstance(key, int): return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+class _PGResult:
+    def __init__(self, rows=(), rowcount=-1, lastrowid=None):
+        self._rows = iter(rows)
+        self.rowcount, self.lastrowid = rowcount, lastrowid
+    def fetchone(self): return next(self._rows, None)
+    def fetchall(self): return list(self._rows)
+    def __iter__(self): return self._rows
+
+def _pg_sql(q, params=(), *, many=False):
+    q = q.strip().rstrip(";")
+    upserts = {
+        "REPLACE INTO settings VALUES(?,?)": "INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v",
+        "REPLACE INTO profile_ext VALUES(?,?)": "INSERT INTO profile_ext(profile_id,data) VALUES(?,?) ON CONFLICT(profile_id) DO UPDATE SET data=EXCLUDED.data",
+        "REPLACE INTO health_connect VALUES(?,?,?)": "INSERT INTO health_connect(profile_id,data,synced_at) VALUES(?,?,?) ON CONFLICT(profile_id) DO UPDATE SET data=EXCLUDED.data,synced_at=EXCLUDED.synced_at",
+        "INSERT OR IGNORE INTO health_imports VALUES(?,?,?)": "INSERT INTO health_imports(profile_id,kind,measured_at) VALUES(?,?,?) ON CONFLICT(profile_id,kind,measured_at) DO NOTHING",
+    }
+    q = upserts.get(q, q)
+    returning = not many and bool(re.match(r"INSERT INTO (users|profiles|docs|outbox)\s*\(", q, re.I))
+    if returning: q += " RETURNING id"
+    if params or many: q = q.replace("%", "%%").replace("?", "%s")
+    return q, returning
+
+class _PGConnection:
+    def __init__(self):
+        import psycopg
+        url = DATABASE_URL
+        if url.startswith("postgres://"): url = "postgresql://" + url[len("postgres://"):]
+        self._conn = psycopg.connect(url, connect_timeout=10)
+    def execute(self, q, params=()):
+        q, returning = _pg_sql(q, params)
+        with self._conn.cursor() as cur:
+            cur.execute(q, params) if params else cur.execute(q)
+            count = cur.rowcount
+            if cur.description:
+                names = [col.name for col in cur.description]
+                rows = [_PGRow(zip(names, row)) for row in cur.fetchall()]
+            else: rows = []
+            return _PGResult(rows, count, rows[0][0] if returning and rows else None)
+    def executemany(self, q, values):
+        q, _ = _pg_sql(q, many=True)
+        with self._conn.cursor() as cur:
+            cur.executemany(q, values)
+            return _PGResult(rowcount=cur.rowcount)
+    def executescript(self, script):
+        for stmt in script.split(";"):
+            if stmt.strip(): self.execute(re.sub(r"\bid INTEGER PRIMARY KEY\b", "id SERIAL PRIMARY KEY", stmt))
+    def commit(self): self._conn.commit()
+    def close(self): self._conn.close()
+    def __enter__(self): return self
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None: self.commit()
+            else: self._conn.rollback()
+        finally: self.close()
+    def __del__(self):
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try: conn.close()
+            except Exception: pass
+
 def db():
+    if DATABASE_URL: return _PGConnection()
     c = sqlite3.connect(DB, timeout=15); c.row_factory = sqlite3.Row; return c
 def init():
     c = db(); c.executescript("""
@@ -47,14 +116,15 @@ def init():
     CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, profile_id INT, role TEXT, content TEXT);
     CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, profile_id INT, kind TEXT, target TEXT, phone TEXT, body TEXT, status TEXT, audit TEXT);
     """)
-    for q in ("ALTER TABLE profiles ADD COLUMN user_id INT", "ALTER TABLE outbox ADD COLUMN wa_id TEXT", "ALTER TABLE emergency ADD COLUMN alerts INT DEFAULT 1"):
-        try: c.execute(q)
-        except sqlite3.OperationalError: pass
+    for q in ("ALTER TABLE profiles ADD COLUMN user_id INT", "ALTER TABLE outbox ADD COLUMN wa_id TEXT", "ALTER TABLE emergency ADD COLUMN alerts INT DEFAULT 1", "ALTER TABLE chat ADD COLUMN thread TEXT DEFAULT 'legacy'"):
+        if DATABASE_URL:
+            c.execute(q.replace("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS "))
+        else:
+            try: c.execute(q)
+            except sqlite3.OperationalError: pass
     c.commit()
+    c.close()
 init()
-with db() as c:
-    if "thread" not in [r[1] for r in c.execute("PRAGMA table_info(chat)")]:
-        c.execute("ALTER TABLE chat ADD COLUMN thread TEXT DEFAULT 'legacy'")
 
 def pid(h):
     p = CUR_PROFILE.get()
